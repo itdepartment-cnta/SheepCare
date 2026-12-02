@@ -1,8 +1,9 @@
 """
-SheepCare Launcher — arranca PostgreSQL, FarmCalendar y el Backend,
-luego abre el navegador. Compilado con PyInstaller como app GUI sin consola.
+SheepCare Launcher — arranca PostgreSQL, MongoDB, GateKeeper, FarmCalendar,
+Weather, Reporting y el Backend, luego abre el navegador. Compilado con PyInstaller como app GUI sin consola.
 """
 
+import json
 import os
 import sys
 import secrets
@@ -30,12 +31,21 @@ GK_ADMIN_FILE         = os.path.join(APPDATA, "gatekeeper_admin.key")
 FC_DJANGO_SECRET_FILE = os.path.join(APPDATA, "farmcalendar_django_secret.key")
 FC_ADMIN_FILE         = os.path.join(APPDATA, "farmcalendar_admin.key")
 FC_GK_SERVICE_SECRET_FILE = os.path.join(APPDATA, "farmcalendar_gatekeeper_service.key")
+WEATHER_JWT_SECRET_FILE   = os.path.join(APPDATA, "weather_jwt.key")
+REPORTING_JWT_SECRET_FILE = os.path.join(APPDATA, "reporting_jwt.key")
+# Clave de OpenWeatherMap del usuario: la escribe el backend al guardarla en
+# Ajustes y Weather la relee en cada uso (no hace falta reiniciarlo).
+OWM_KEY_FILE              = os.path.join(APPDATA, "openweathermap.key")
 
 # Directorios de trabajo para los servidores Waitress (GateKeeper/FarmCalendar
 # escriben "logs/waitress.log" relativo a su cwd). No puede ser el directorio
 # de instalación: Program Files no es escribible por un usuario normal.
 GATEKEEPER_RUN_DIR = os.path.join(APPDATA, "gatekeeper_run")
 CALENDAR_RUN_DIR   = os.path.join(APPDATA, "calendar_run")
+WEATHER_RUN_DIR    = os.path.join(APPDATA, "weather_run")
+REPORTING_RUN_DIR  = os.path.join(APPDATA, "reporting_run")
+REPORTS_DIR        = os.path.join(APPDATA, "reports")          # PDF generados (se borran solos)
+MONGO_DATA         = os.path.join(APPDATA, "mongodata")
 
 PGSQL_BIN      = os.path.join(BASE_DIR, "pgsql", "bin")
 PG_CTL         = os.path.join(PGSQL_BIN, "pg_ctl.exe")
@@ -48,8 +58,17 @@ CALENDAR_MANAGE_EXE = os.path.join(CALENDAR_DIR, "sheepcare-calendar-manage.exe"
 GATEKEEPER_DIR = os.path.join(BASE_DIR, "gatekeeper")
 GATEKEEPER_EXE = os.path.join(GATEKEEPER_DIR, "sheepcare-gatekeeper.exe")
 GATEKEEPER_MANAGE_EXE = os.path.join(GATEKEEPER_DIR, "sheepcare-gatekeeper-manage.exe")
+MONGOD_EXE     = os.path.join(BASE_DIR, "mongodb", "bin", "mongod.exe")
+WEATHER_EXE    = os.path.join(BASE_DIR, "weather", "sheepcare-weather.exe")
+REPORTING_EXE  = os.path.join(BASE_DIR, "reporting", "sheepcare-reporting.exe")
 
-APP_URL      = "http://localhost:8000"
+# Los dos puertos que abre el usuario van altos y poco comunes (8000/8002 los usan
+# otras herramientas de desarrollo, p. ej. extensiones de VS Code que se quedan con
+# 127.0.0.1:8000 y tapan al backend, que escucha en 0.0.0.0). Si se cambian aqui,
+# cambiar tambien VITE_FC_URL en build-release.ps1 y los puertos de test-bundle.ps1.
+APP_PORT     = 48000
+FC_PORT      = 48002
+APP_URL      = f"http://localhost:{APP_PORT}"
 PG_PORT      = 5433
 PG_SUPERUSER = "postgres"
 PG_USER      = "farmcalendar"
@@ -59,6 +78,12 @@ GK_USER      = "gatekeeper"
 GK_PASS      = "gatekeeper_pass"
 GK_DB        = "gatekeeper"
 GK_PORT      = 8001
+RP_USER      = "reporting"
+RP_PASS      = "reporting_pass"
+RP_DB        = "reporting"
+WEATHER_PORT   = 8003
+REPORTING_PORT = 8004
+MONGO_PORT     = 27018    # no el 27017 por defecto, por si el equipo ya tiene un MongoDB
 
 NO_WINDOW    = 0x08000000   # CREATE_NO_WINDOW
 DETACHED     = 0x00000008   # DETACHED_PROCESS
@@ -164,6 +189,49 @@ def start_detached(*cmd, env=None, cwd=None) -> None:
         env=env,
         cwd=cwd,
     )
+
+
+def wait_for_port(port: int, seconds: int = 30) -> bool:
+    """Espera a que 127.0.0.1:<port> acepte conexiones TCP."""
+    import socket
+    for _ in range(seconds):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(1)
+    return False
+
+
+def port_listeners(port: int) -> list:
+    """Procesos que escuchan en el puerto TCP: [(direccion, pid, imagen)].
+    Se lee de netstat (sin depender del idioma de Windows: se reconoce el
+    estado de escucha por su direccion remota, 0.0.0.0:0 o [::]:0)."""
+    _, out = run_cmd_output("netstat", "-ano", "-p", "TCP")
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 5 or not parts[2].endswith(":0"):
+            continue
+        local, pid = parts[1], parts[4]
+        if local.rsplit(":", 1)[-1] != str(port) or not pid.isdigit():
+            continue
+        _, task = run_cmd_output("tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH")
+        name = task.strip().split('","')[0].strip('"') if task.strip().startswith('"') else "desconocido"
+        found.append((local.rsplit(":", 1)[0], int(pid), name))
+    return found
+
+
+def foreign_listeners(port: int) -> list:
+    """Los que escuchan en el puerto sin ser un servicio de SheepCare."""
+    return [l for l in port_listeners(port) if not l[2].lower().startswith("sheepcare-")]
+
+
+def port_conflict_message(port: int, listeners: list) -> str:
+    quien = ", ".join(sorted({f"{name} (PID {pid})" for _, pid, name in listeners}))
+    return (f"El puerto {port} lo está usando otro programa:\n{quien}\n\n"
+            "SheepCare lo necesita libre. Cierra ese programa (si es VS Code, una "
+            "extensión con servidor local como Live Server) y vuelve a abrir SheepCare.")
 
 
 # ── Secretos persistidos ──────────────────────────────────────────────────────
@@ -293,15 +361,31 @@ def launch():
     # 1. Comprobar si ya está corriendo
     import urllib.request
     import urllib.error
+    # Solo cuenta si contesta SheepCare: otro programa con el puerto no es "ya activo".
     try:
-        urllib.request.urlopen(APP_URL, timeout=2)
-        ui_status("SheepCare ya está activo — abriendo navegador...")
-        time.sleep(0.5)
-        webbrowser.open(APP_URL)
-        ui_done()
-        return
+        with urllib.request.urlopen(APP_URL + "/api/health", timeout=3) as r:
+            health = json.load(r)
+        if health.get("status") == "ok" and "version" in health:
+            ui_status("SheepCare ya está activo — abriendo navegador...")
+            time.sleep(0.5)
+            webbrowser.open(APP_URL)
+            ui_done()
+            return
     except Exception:
         pass
+
+    # 1b. Puertos de la interfaz libres. Un programa ajeno con el puerto (aunque solo
+    # sea en 127.0.0.1) se queda con las conexiones del navegador y la pestaña no carga.
+    for puerto in (APP_PORT, FC_PORT):
+        ajenos = foreign_listeners(puerto)
+        if ajenos:
+            ui_fatal(port_conflict_message(puerto, ajenos))
+            return
+    # Un backend nuestro que escucha pero no contesta esta colgado: se sustituye.
+    for _, pid, name in port_listeners(APP_PORT):
+        if name.lower().startswith("sheepcare-backend"):
+            run_cmd("taskkill", "/F", "/PID", str(pid), timeout=15)
+            time.sleep(1)
 
     # 2. Verificar binarios necesarios
     for exe, nombre in [(PG_CTL, "pg_ctl"), (BACKEND_EXE, "backend"), (CALENDAR_EXE, "calendar"),
@@ -370,6 +454,12 @@ def launch():
     run_cmd_output(PSQL, "-U", PG_SUPERUSER, "-p", str(PG_PORT),
                    "-c", f"CREATE DATABASE {GK_DB} OWNER {GK_USER};",
                    "postgres")
+    run_cmd_output(PSQL, "-U", PG_SUPERUSER, "-p", str(PG_PORT),
+                   "-c", f"CREATE USER {RP_USER} WITH PASSWORD '{RP_PASS}';",
+                   "postgres")
+    run_cmd_output(PSQL, "-U", PG_SUPERUSER, "-p", str(PG_PORT),
+                   "-c", f"CREATE DATABASE {RP_DB} OWNER {RP_USER};",
+                   "postgres")
 
     # 7. Variables de entorno para los servicios
     base_env = os.environ.copy()
@@ -420,8 +510,8 @@ def launch():
             # API de login — el default es un hostname de Docker ('gatekeeper')
             # que no resuelve en esta instalación sin Docker.
             "INTERNAL_GK_URL": f"http://127.0.0.1:{GK_PORT}/",
-            "FARM_CALENDAR_API": "http://127.0.0.1:8002/api/",
-            "FARM_CALENDAR_POST_AUTH": "http://127.0.0.1:8002/post_auth/",
+            "FARM_CALENDAR_API": f"http://127.0.0.1:{FC_PORT}/api/",
+            "FARM_CALENDAR_POST_AUTH": f"http://127.0.0.1:{FC_PORT}/post_auth/",
             # WhiteNoise sirve el CSS/JS desde aquí (CompressedManifestStaticFilesStorage
             # necesita el manifest de "collectstatic"); el default cae dentro del
             # directorio de instalación, no escribible por un usuario normal.
@@ -468,7 +558,7 @@ def launch():
     os.makedirs(os.path.join(CALENDAR_RUN_DIR, "logs"), exist_ok=True)
     fc_django_secret = get_or_create_secret(FC_DJANGO_SECRET_FILE)
     cal_env = base_env.copy()
-    cal_env["APP_PORT"] = "8002"
+    cal_env["APP_PORT"] = str(FC_PORT)
     cal_env["JWT_SIGNING_KEY"] = jwt_secret
     cal_env["DJANGO_SECRET_KEY"] = fc_django_secret
     cal_env["JWT_COOKIE_NAME"] = "OpenAgriAuth"
@@ -509,24 +599,105 @@ def launch():
 
     start_detached(CALENDAR_EXE, env=cal_env, cwd=CALENDAR_RUN_DIR)
 
+    # 9.5 Weather (tiempo y THI) y Reporting (informes PDF). Como GateKeeper, no
+    # son dependencias duras: si fallan, el resto de SheepCare funciona igual y
+    # solo las vistas «Tiempo» e informes avisan de que no estan disponibles.
+    weather_jwt = get_or_create_secret(WEATHER_JWT_SECRET_FILE)
+    reporting_jwt = get_or_create_secret(REPORTING_JWT_SECRET_FILE)
+
+    if os.path.exists(MONGOD_EXE) and os.path.exists(WEATHER_EXE):
+        ui_status("Iniciando servicio meteorológico...", "")
+        try:
+            os.makedirs(MONGO_DATA, exist_ok=True)
+            os.makedirs(os.path.join(WEATHER_RUN_DIR, "logs"), exist_ok=True)
+            # Si ya hay un mongod nuestro en marcha (arranque anterior) no se
+            # lanza otro: el segundo fallaria por el bloqueo del directorio de datos.
+            if not wait_for_port(MONGO_PORT, 1):
+                start_detached(MONGOD_EXE, "--dbpath", MONGO_DATA, "--bind_ip", "127.0.0.1",
+                               "--port", str(MONGO_PORT),
+                               "--logpath", os.path.join(LOG_DIR, "mongod.log"),
+                               "--logappend", "--quiet")
+            if wait_for_port(MONGO_PORT, 30):
+                wt_env = os.environ.copy()
+                wt_env.update({
+                    "WEATHER_SRV_PORT": str(WEATHER_PORT),
+                    "WEATHER_SRV_HOSTNAME": "127.0.0.1",
+                    "EXTRA_ALLOWED_HOSTS": "127.0.0.1,localhost",
+                    "JWT_KEY": weather_jwt,
+                    "ALGORITHM": "HS256",
+                    "DISABLE_AUTH": "false",
+                    "WEATHER_SRV_DATABASE_URI": f"mongodb://127.0.0.1:{MONGO_PORT}",
+                    "WEATHER_SRV_DATABASE_NAME": "openagridb",
+                    "WEATHER_SRV_OPENWEATHERMAP_API_KEY_FILE": OWM_KEY_FILE,
+                    # GATEKEEPER_URL y PUSH_* sin definir a proposito: ni se registra
+                    # en GateKeeper ni escribe en Farm Calendar.
+                })
+                start_detached(WEATHER_EXE, env=wt_env, cwd=WEATHER_RUN_DIR)
+        except Exception:
+            pass
+
+    if os.path.exists(REPORTING_EXE):
+        ui_status("Iniciando servicio de informes...", "")
+        try:
+            os.makedirs(os.path.join(REPORTING_RUN_DIR, "logs"), exist_ok=True)
+            os.makedirs(REPORTS_DIR, exist_ok=True)
+            rp_env = os.environ.copy()
+            rp_env.update({
+                "REPORTING_SERVICE_NAME": "reporting",
+                "REPORTING_SERVICE_PORT": str(REPORTING_PORT),
+                "REPORTING_USING_GATEKEEPER": "false",
+                "REPORTING_BACKEND_CORS_ORIGINS": f'["http://127.0.0.1:{APP_PORT}", "http://localhost:{APP_PORT}"]',
+                "REPORTING_POSTGRES_HOST": "127.0.0.1",
+                "REPORTING_POSTGRES_PORT": str(PG_PORT),
+                "REPORTING_POSTGRES_DB": RP_DB,
+                "REPORTING_POSTGRES_USER": RP_USER,
+                "REPORTING_POSTGRES_PASSWORD": RP_PASS,
+                "JWT_SIGNING_KEY": reporting_jwt,
+                "JWT_ACCESS_TOKEN_EXPIRATION_TIME": "60",
+                # Con barra final: el codigo concatena rutas a este prefijo.
+                "PDF_DIRECTORY": REPORTS_DIR.replace("\\", "/") + "/",
+                "REPORTING_PDF_RETENTION_HOURS": "1",
+                "REPORTING_PDF_CLEANUP_INTERVAL_MINUTES": "15",
+            })
+            start_detached(REPORTING_EXE, env=rp_env, cwd=REPORTING_RUN_DIR)
+        except Exception:
+            pass
+
     # 10. Arrancar Backend
     ui_status("Iniciando SheepCare...", "")
     bk_env = base_env.copy()
     bk_env["SHEEPCARE_DB_PATH"]        = DB_PATH
-    bk_env["FARMCALENDAR_API_URL"]     = "http://127.0.0.1:8002/api/v1/"
-    bk_env["BACKEND_PORT"]             = "8000"
+    bk_env["FARMCALENDAR_API_URL"]     = f"http://127.0.0.1:{FC_PORT}/api/v1/"
+    bk_env["BACKEND_PORT"]             = str(APP_PORT)
     bk_env["FARMCALENDAR_JWT_SECRET"]  = jwt_secret
+    bk_env["WEATHER_API_URL"]          = f"http://127.0.0.1:{WEATHER_PORT}"
+    bk_env["WEATHER_JWT_KEY"]          = weather_jwt
+    bk_env["REPORTING_API_URL"]        = f"http://127.0.0.1:{REPORTING_PORT}"
+    bk_env["OPENWEATHERMAP_KEY_FILE"]  = OWM_KEY_FILE
     start_detached(BACKEND_EXE, env=bk_env)
 
     # 11. Esperar al backend (max 120 s)
     ui_status("Esperando que SheepCare esté listo...", "")
+    listo = False
     for i in range(60):
         try:
-            urllib.request.urlopen(APP_URL + "/api/health", timeout=2)
-            break
+            with urllib.request.urlopen(APP_URL + "/api/health", timeout=2) as r:
+                listo = json.load(r).get("status") == "ok"
+            if listo:
+                break
         except Exception:
-            time.sleep(2)
-            ui_status("Esperando que SheepCare esté listo...", f"{(i+1)*2}s")
+            pass
+        time.sleep(2)
+        ui_status("Esperando que SheepCare esté listo...", f"{(i+1)*2}s")
+        if i % 5 == 4:  # cada 10 s: ¿se ha colado otro programa en el puerto?
+            ajenos = foreign_listeners(APP_PORT)
+            if ajenos:
+                ui_fatal(port_conflict_message(APP_PORT, ajenos))
+                return
+    if not listo:
+        ui_fatal("SheepCare no ha llegado a arrancar.\n\n"
+                 f"Revisa el registro en:\n{os.path.join(APPDATA, 'backend-startup.log')}")
+        return
 
     # 12. Abrir navegador y cerrar launcher
     ui_status("¡Listo! Abriendo SheepCare...", "")

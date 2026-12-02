@@ -11,11 +11,14 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from .api import farms, uploads, results, animals, settings, milk_quality
+from .api import farms, uploads, results, animals, settings, milk_quality, weather, reporting
 
 logger = logging.getLogger(__name__)
 
 _AUTO_SYNC_INTERVAL = int(os.environ.get("AUTO_SYNC_INTERVAL_MINUTES", "15")) * 60
+
+# Versión de la aplicación: la de la API y la de /api/health son la misma.
+APP_VERSION = "1.5.0"
 
 
 def _run_auto_sync() -> None:
@@ -27,9 +30,11 @@ def _run_auto_sync() -> None:
     if not svc.check_cloud_connectivity():
         return
     push = svc.sync_to_cloud()
-    if push.get("success"):
-        svc.pull_from_cloud()
-    logger.info("Auto-sync completed: %s", push)
+    pull = svc.pull_from_cloud() if push.get("success") else None
+    logger.info("Auto-sync completed: push=%s pull=%s", push, pull)
+    # Un pull que falla no debe pasar por correcto: solo quedaba en una línea de INFO.
+    if pull is not None and not pull.get("success"):
+        logger.warning("Auto-sync: el pull falló: %s", pull.get("error"))
 
 
 async def _auto_sync_loop() -> None:
@@ -44,6 +49,7 @@ async def _auto_sync_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.sync_weather_key_file()
     task = asyncio.create_task(_auto_sync_loop())
     yield
     task.cancel()
@@ -56,14 +62,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="SHEEPCARE API",
     description="Smart Estrus Detection System - Backend API",
-    version="2.0.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
 # CORS - allow frontend dev server and production
 origins = os.environ.get(
     "CORS_ORIGINS",
-    "http://localhost:5173,http://localhost:3000,http://localhost:8002",
+    "http://localhost:5173,http://localhost:3000,http://localhost:8002,http://localhost:48002",
 ).split(",")
 
 app.add_middleware(
@@ -81,11 +87,13 @@ app.include_router(results.router, prefix="/api/results", tags=["Results"])
 app.include_router(animals.router, prefix="/api/animals", tags=["Animals"])
 app.include_router(settings.router, prefix="/api/settings", tags=["Settings"])
 app.include_router(milk_quality.router, prefix="/api/milk-quality", tags=["Milk Quality"])
+app.include_router(weather.router, prefix="/api/weather", tags=["Weather"])
+app.include_router(reporting.router, prefix="/api/reporting", tags=["Reporting"])
 
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "1.0.0"}
+    return {"status": "ok", "version": APP_VERSION}
 
 
 # ── Servir frontend React ─────────────────────────────────────────────────────

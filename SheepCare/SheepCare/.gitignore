@@ -1,5 +1,6 @@
 # SHEEPCARE MVP
 .venv/
+.venv-*/
 venv/
 node_modules/
 dist/
@@ -16,10 +17,15 @@ __pycache__/
 # GateKeeper (cloned from GitHub)
 /gatekeeper/
 
+# Weather y Reporting (forks CNTA, clonados en build-time)
+/weather/
+/reporting/
+
 # Installers / build artifacts
 installer/dist/
 installer/build/
 installer/pgsql/
+installer/mongodb/
 installer/assets/*.exe
 installer/docker-compose.yml
 installer/images/
@@ -36,14 +42,14 @@ Open_Source_Software_Documentation_template_with_Examples_ESTRUS_APP.docx
 SheepCare_OSS_Documentation.docx
 SheepCare_OSS_Documentation.pdf
 
-# Tests (empty placeholder)
-backend/tests/
-
 # User uploads
 backend/data/uploads/
 
-# ML model (proprietary — distribute via installer only)
+# ML models: se versionan los de models/ (publicados con DOI en Zenodo);
+# los candidatos en evaluacion quedan fuera.
 *.joblib
+!/models/*.joblib
+/models/candidatos/
 
 # Excel files a user may pass/generate through backend/scripts/programa_celo.py
 backend/scripts/*.xlsx
