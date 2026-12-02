@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use this software or its models, please cite it as below."
+type: software
+title: "SheepCare Edge: estrus detection and milk quality models for sheep"
+version: v1.5.0
+date-released: "2026-12-02"
+license: GPL-3.0-only
+repository-code: "https://github.com/itdepartment-cnta/Sheepcare"
+abstract: >-
+  SheepCare is an AI-powered system developed by CNTA for sheep farming. This
+  release includes the Edge version (a native Windows application that runs
+  on-farm), the standalone classification scripts (estrus detection and
+  somatic cell count milk quality) and the trained models
+  (estrus_clasification.joblib and milk_quality_scc.joblib).
+keywords:
+  - sheep
+  - estrus detection
+  - milk quality
+  - somatic cell count
+  - precision livestock farming
+  - machine learning
+  - OpenAgri
+authors:
+  - family-names: Menezes Medina
+    given-names: Jorge Daniel
+    affiliation: "CNTA (Centro Nacional de Tecnología y Seguridad Alimentaria)"
+  - family-names: Marín Méndez
+    given-names: Juan
+    affiliation: "CNTA (Centro Nacional de Tecnología y Seguridad Alimentaria)"
+    orcid: "https://orcid.org/0000-0002-7746-6365"
