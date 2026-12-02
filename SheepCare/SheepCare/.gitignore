@@ -45,8 +45,11 @@ SheepCare_OSS_Documentation.pdf
 # User uploads
 backend/data/uploads/
 
-# ML model (proprietary — distribute via installer only)
+# ML models: se versionan los de models/ (publicados con DOI en Zenodo);
+# los candidatos en evaluacion quedan fuera.
 *.joblib
+!/models/*.joblib
+/models/candidatos/
 
 # Excel files a user may pass/generate through backend/scripts/programa_celo.py
 backend/scripts/*.xlsx
